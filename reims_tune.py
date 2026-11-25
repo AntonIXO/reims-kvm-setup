@@ -34,7 +34,7 @@ PROFILES = {
     'vmxnet3-net': {'NIC': 'vmxnet3'},
     'no-audio': {'AUDIO_DEVICE': 'none'},
     'virtio-audio': {'AUDIO_DEVICE': 'virtio', 'AUDIO': 'pipewire', 'AUDIO_INPUT': 'on'},
-    'virtio-audio-sandbox': {'AUDIO_DEVICE': 'virtio-sandbox'},
+    'virtio-audio-sandbox': {'AUDIO_DEVICE': 'virtio-sandbox', 'CLIPBOARD': 'off'},
     'nvme': {'STORAGE': 'nvme'},
     'gpu-high': {},
     'halt-poll': {},
@@ -45,7 +45,7 @@ BASELINE = {
     'PIN': 'on', 'MEM_LOCK': 'off', 'CPU_PM': 'off', 'RAM_PREALLOC': 'off',
     'STORAGE': 'virtio', 'NETWORK': 'passt', 'NIC': 'virtio',
     'AUDIO_DEVICE': 'virtio', 'AUDIO': 'pipewire', 'AUDIO_INPUT': 'off', 'RESOLUTION': '1440x900',
-    'CLIPBOARD': 'off',
+    'CLIPBOARD': 'on',
 }
 POLL = Path('/sys/module/kvm/parameters/halt_poll_ns')
 DEFAULT_HALT_POLL = '4000000'
@@ -276,6 +276,11 @@ def launch(profile, trial_id, in_scope, *, direct=False):
     if not (env.get('DISPLAY') or env.get('WAYLAND_DISPLAY')):
         raise RuntimeError('Launch from your graphical desktop session')
     config = {} if direct else BASELINE | PROFILES[profile]
+    clipboard = env.get('REIMS_VM_CLIPBOARD')
+    if clipboard is not None:
+        if clipboard not in ('on', 'off'):
+            raise RuntimeError('Use REIMS_VM_CLIPBOARD=on or off')
+        config['CLIPBOARD'] = clipboard
     halt_poll = (env.get('REIMS_VM_HALT_POLL_NS') or DEFAULT_HALT_POLL) if direct else 'off'
     if halt_poll not in ('off', DEFAULT_HALT_POLL):
         raise RuntimeError('Use REIMS_VM_HALT_POLL_NS=4000000 or off')

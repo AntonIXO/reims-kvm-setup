@@ -61,6 +61,24 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(args[args.index('-l') + 1], 'fixture-guest')
         self.assertEqual(args[-1], '127.0.0.1')
 
+    def test_named_launch_keeps_clipboard_and_honors_explicit_opt_out(self):
+        for override, expected in ((None, 'on'), ('off', 'off'), ('on', 'on')):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as name:
+                env = dict(os.environ, DISPLAY=':fixture', REIMS_VM_RAM_MIB='3072')
+                env.pop('REIMS_VM_CLIPBOARD', None)
+                if override is not None:
+                    env['REIMS_VM_CLIPBOARD'] = override
+                child = Mock()
+                child.wait.return_value = 0
+                disk = Mock(f_bavail=2**32, f_frsize=4096)
+                with patch.dict(os.environ, env, clear=True), patch.object(tune, 'STATE', Path(name)), \
+                     patch.object(tune, 'mem_available', return_value=8192), \
+                     patch.object(tune.os, 'statvfs', return_value=disk), \
+                     patch.object(tune.subprocess, 'Popen', return_value=child) as start:
+                    self.assertEqual(tune.launch('baseline', 'fixture', False), 0)
+                self.assertEqual(start.call_args.kwargs['env']['REIMS_VM_CLIPBOARD'], expected)
+        self.assertEqual(tune.PROFILES['virtio-audio-sandbox']['CLIPBOARD'], 'off')
+
     @unittest.skipUnless(all(os.access(d, os.R_OK | os.W_OK) for d in ('/dev/kvm', '/dev/udmabuf')),
                          'the launcher checks for KVM and udmabuf access')
     def test_direct_launcher_audio_cpu_and_network_argv(self):
