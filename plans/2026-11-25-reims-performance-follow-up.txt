@@ -1,0 +1,152 @@
+Скрипт показал несколько важных моментов. Я бы скорректировал предыдущий план следующим образом.
+1. Разрешение 1080p / 60 Hz
+Есть нюанс Reims: resolution задаёт первоначальный размер окна в логических точках, а не обязательно разрешение гостевой macOS. На HiDPI-хосте разрешение гостя масштабируется с учётом host display scale. Частоту гостевой дисплей получает от хоста. Документация Reims.
+Масштаб Linux	REIMS_VM_RESOLUTION для 1080p
+100%	1920x1080
+125%	1536x864
+150%	1280x720
+200%	960x540
+
+Если у тебя KDE с масштабированием 200%:
+REIMS_VM_RESOLUTION=960x540 ./osx-kvm/run_vm.sh --tune-test
+
+
+Перед запуском выставь 60 Hz в KDE → Display Configuration.
+
+После загрузки проверь фактическое разрешение в macOS через system_profiler SPDisplaysDataType.
+2. Обязательно добавить memory preallocation
+Главное изменение QEMU
+В твоём скрипте shared memfd уже есть, но prealloc отсутствует.
+
+Замени:
+-object "memory-backend-memfd,id=ram,size=${ram}M,share=on"
+
+
+На:
+-object "memory-backend-memfd,id=ram,size=${ram}M,share=on,prealloc=on,prealloc-threads=${cpus}"
+
+
+Оставь:
+cat /sys/kernel/mm/transparent_hugepage/shmem_enabled
+
+
+В режиме advise, как сейчас.
+
+После запуска проверь:
+grep -E "huge pages after MADV_COLLAPSE" "$state/qemu.log"
+
+
+При 16 GB RAM оставь гостю 5120 MiB. Желательно иметь около 7 GiB MemAvailable перед запуском. mem-lock по-прежнему выключен.
+
+Это соответствует механизму, который рекомендует сам Reims: Huge pages and preallocation.
+3. Проверить 8 vCPU вместо 12
+Сейчас у тебя 12 vCPU, шесть ядер × два потока. Я бы провёл A/B-тест с восемью.
+
+Но скрипт необходимо немного изменить: он разрешает только 6 или 12 CPU и жёстко задаёт cores=6.
+
+Сделай топологию динамической:
+case "$cpus" in
+  8)
+    guest_cores=4
+    guest_threads=2
+    ;;
+  12)
+    guest_cores=6
+    guest_threads=2
+    ;;
+  *)
+    printf 'Use 8 or 12 vCPUs.\n' >&2
+    exit 2
+    ;;
+esac
+
+
+И замени -smp:
+-smp "cpus=$cpus,maxcpus=$cpus,sockets=1,cores=$guest_cores,threads=$guest_threads"
+
+
+Для восьми vCPU обнови также pin_reims.py:
+Назначение	Host CPU
+IOThread	2–3
+8 vCPU	4–11
+Свободны для Linux	0–1, 12–15
+
+Сравни 8 и 12 vCPU на одинаковой нагрузке.
+4. Исправить приоритет QEMU
+Это потенциально важнее количества ядер.
+QPID=$(pgrep -n -f '[q]emu-system-x86_64.*reims-graphics-pci')
+
+ps -p "$QPID" -o pid,ni,cls,psr,comm
+
+
+Если увидишь:
+NI 9
+
+
+проверь ananicy-cpp: он может автоматически занижать приоритет QEMU.
+
+Убери для QEMU правило Heavy_CPU, выставив обычный nice 0.
+
+Не нужно сразу ставить nice -10. Сначала проверь результат на нейтральном приоритете.
+
+Измерения Reims на 780M и CachyOS показывают, что scheduler starvation способен вызывать задержки кадров свыше секунды.
+5. Максимальная производительность на зарядке
+Теперь имеет смысл включить агрессивный профиль.
+powerprofilesctl set performance
+
+
+Проверь AMD P-State:
+cat /sys/devices/system/cpu/amd_pstate/status
+
+
+Для Radeon 780M проверь доступность:
+cat /sys/class/drm/cardX/device/power_dpm_force_performance_level
+
+
+Если устройство поддерживает high, попробуй:
+echo high | sudo tee /sys/class/drm/cardX/device/power_dpm_force_performance_level
+
+
+После теста вернуть auto.
+
+Следи за температурой: CPU и iGPU делят тепловой бюджет.
+6. Ещё две необязательные замены устройств
+Сейчас:
+-device vmxnet3,netdev=net0,...
+
+
+Reims использует virtio-net-pci. Я бы попробовал его вместо VMware-сетевой карты:
+-device virtio-net-pci,netdev=net0,id=net0,mac=52:54:00:c9:18:27,addr=0x3
+
+
+passt оставляем. Проверить AppleVirtIO и сеть после загрузки.
+
+Со звуком интереснее: у тебя audiodev none и эмулируемый ICH9 HDA. Если звук не нужен, можно убрать эти устройства целиком. Если нужен — перейти на два отдельных VirtIO Sound устройства (output-only и input-only), как в Reims QEMU configuration.
+
+Это скорее очистка виртуального оборудования, чем ускорение интерфейса.
+7. Опционально: KVM halt polling
+Раз энергопотребление не беспокоит, можно попробовать:
+OLD=$(cat /sys/module/kvm/parameters/halt_poll_ns)
+echo 4000000 | sudo tee /sys/module/kvm/parameters/halt_poll_ns
+
+
+Reims измерял около 1,7–2,3% выигрыша в Geekbench CPU на Ryzen 8745H, но практически без выигрыша в Safari FPS.
+
+После теста:
+echo "$OLD" | sudo tee /sys/module/kvm/parameters/halt_poll_ns
+
+
+
+Итоговый приоритет
+№	Изменение	Решение
+1	1080p / 60 Hz	Сделать
+2	memfd prealloc + huge pages	Сделать
+3	QEMU nice 0 вместо возможного nice 9	Проверить
+4	8 vs 12 vCPU	Сравнить
+5	CPU/GPU Performance mode	Включить
+6	VirtIO network вместо vmxnet3	Попробовать
+7	KVM halt polling 4 ms	Эксперимент
+
+Остальное оставляем: Zen4 CPU profile, XSAVE workaround, O3+LTO, Reims kexts, RADV, VirtIO Block, IOThread, passt, pinning. Не включаем AMD Vanilla, AVX-512 для гостевых приложений, cpu-pm и mem-lock.
+
+Главное — сначала сделать 1080p60, preallocation и scheduler priority. Это три изменения, которые я бы проверил до любых новых патчей ядра или EFI.

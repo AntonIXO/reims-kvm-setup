@@ -1,0 +1,342 @@
+Теперь можно составить гораздо более точный план. У тебя уже реализована большая часть очевидных оптимизаций. Повторно предлагать VFIO, VirtIO Block, passt, CPU pinning или Reims kexts бессмысленно.
+
+Я выделил три оставшихся направления с наибольшим потенциалом:
+1. Ускорить выполнение графических команд на хосте (RADV и Reims).
+2. Оптимизировать распределение CPU между macOS VM и Linux.
+3. Уменьшить задержки памяти и диска.
+Важное уточнение по присланному launcher
+run_vm.sh — это не активная Reims-конфигурация. По логике скрипта обычный запуск передаёт управление run_vm_reims.sh; показанный ниже блок с vmware-svga выполняется только при --svga.
+
+Поэтому его старые параметры NVMe, SLIRP и EHCI не нужно повторно оптимизировать. Дальше рассматриваем именно Reims-профиль.
+Что говорят результаты диагностики
+- Radeon 780M (1002:15bf) действительно обнаруживается через RADV.
+- llvmpipe присутствует как второй Vulkan device, но это само по себе не означает программный рендеринг.
+- /dev/udmabuf существует и доступен группе kvm.
+- THP установлен в режиме advise. Это разрешает использование transparent huge pages по запросу, но ещё не доказывает, что вся память VM реально размещена на huge pages.
+- Ryzen 7840HS предоставляет 8 физических ядер и 16 логических потоков.
+- При текущем pinning vCPU используют host threads 4–15, а IOThread — 2–3. Таким образом, CPU 0–1 остаются для остальной работы хоста.
+Vulkan warnings про отсутствие vkGetPhysicalDeviceDisplayPropertiesKHR сами по себе не указывают на неисправность RADV. Это функции Vulkan display extensions, а Reims выводит изображение через собственное окно.
+2. Приоритет №1 — исправить CPU scheduling
+Самый перспективный системный тест
+Нашёл очень релевантное измерение в самом Reims: Ryzen 7 8745H, CachyOS, Radeon 780M, macOS Tahoe 26.7.2.
+
+У разработчиков ananicy-cpp автоматически выставлял:
+- QEMU: nice 9 (Heavy_CPU);
+- процессы Bash и сборки: nice -4 (Doc-View).
+Из-за этого vCPU постоянно проигрывали конкуренцию другим процессам. При 16 фоновых процессах Safari scrolling упал до 38 FPS с задержками кадров до 1097 мс. На свободном хосте было 60 FPS. При этом графические потоки Reims простаивали: проблема была именно в планировщике CPU.
+
+Источник: Reims — Linux scheduling measurements.
+
+У тебя та же ОС и практически та же аппаратная платформа. Поэтому я бы проверил это раньше, чем менял количество vCPU.
+
+Что сделать:
+QPID=$(pgrep -n -f '[q]emu-system-x86_64.*reims-graphics-pci')
+
+ps -p "$QPID" -o pid,ni,cls,rtprio,psr,comm
+cat "/proc/$QPID/cgroup"
+
+systemctl is-active ananicy-cpp
+
+
+Ожидаемое значение NI=0, а не 9.
+
+Если увидишь 9, нужно исправить правило Ananicy для QEMU, а не просто повысить приоритет одного потока. Если QEMU запущен в cgroup терминала вместе с компиляторами, стоит вынести VM в отдельный systemd scope.
+
+Я бы начал с Nice=0, CPUWeight=100. Не надо сразу давать QEMU отрицательный nice: Linux desktop и графическому стеку хоста тоже нужен процессор.
+
+3. Приоритет №2 — разрешение и частота обновления GPU
+Есть конкретное измерение Reims именно на Radeon 780M:
+Стоимость композиции кадра 3840×2400
+24,4 мс
+780M, Mesa 26.2.6, измерение Reims от 8 ноября 2026 года
+
+Теоретический предел по этому времени
+≈41 FPS
+
+Бюджет кадра при 60 Hz
+16,67 мс
+
+Бюджет кадра при 120 Hz
+8,33 мс
+
+Это измерение композиции, а не полный бенчмарк GPU. Источник
+
+Если твой гостевой экран работает в районе 3200×2000, я бы обязательно сделал A/B-тест:
+Режим	Разрешение	Частота
+A	3200×2000	120 Hz
+B	2560×1600	120 Hz
+C	2560×1600	60 Hz
+D	1920×1200	60 Hz
+
+В Reims разрешение гостевого дисплея следует размеру окна, а частота — частоте обновления host screen. Поэтому для теста C и D можно переключить экран Linux на 60 Hz через KDE Display Configuration.
+
+Я бы ожидал, что B даст наиболее интересный компромисс между чёткостью и отзывчивостью. Это гипотеза, а не обещание конкретного FPS.
+4. Память: проверить huge pages и preallocation
+Высокий приоритет, если ещё не включено
+У тебя уже правильный режим:
+always within_size [advise] never deny force
+
+
+Не нужно переключать его на always.
+
+Reims делает более интересную вещь: после предварительного выделения shared memfd вызывает MADV_COLLAPSE, который объединяет страницы по 2 MiB. Это работает даже при shmem_enabled=advise.
+
+В измерениях разработчиков на CachyOS и Radeon 780M при VM с 8 GiB:
+- 7.94 GiB оказались на huge pages;
+- 62 MiB остались на обычных страницах;
+- операция объединения заняла 11 ms.
+Источник: Reims — Huge pages and guest RAM.
+
+Проверь, что твой активный QEMU использует:
+-machine q35,memory-backend=ram,dump-guest-core=off,max-ram-below-4g=1G
+
+-object memory-backend-memfd,id=ram,size=8192M,share=on,prealloc=on,prealloc-threads=12
+
+-m 8192M
+
+
+prealloc-threads должно соответствовать количеству vCPU. Если перейдёшь на 8 vCPU, поставь 8.
+
+В QEMU-логе ищи:
+memory backend 'ram': ... bytes on huge pages after MADV_COLLAPSE
+
+
+Дополнительно:
+QPID=$(pgrep -n -f '[q]emu-system-x86_64.*reims-graphics-pci')
+
+grep -E 'ShmemPmdMapped|AnonHugePages|Rss|Pss' \
+  "/proc/$QPID/smaps_rollup"
+
+
+Не включай mem-lock и не увеличивай VM RAM до 12 GB. При 16 GB физической памяти это может ухудшить общую производительность. Reims использует дополнительную память хоста под графические ресурсы. Reims: memory usage.
+5. A/B-тест: 12 vCPU против 8 vCPU
+Стоит проверить
+Твоя текущая конфигурация:
+- 12 vCPU;
+- 6 виртуальных ядер × 2 потока;
+- host threads 4–15;
+- IOThread на 2–3.
+Получается, VM занимает шесть физических ядер. Linux и его графический стек располагают оставшимися ресурсами, но их не так много.
+
+Я бы сделал отдельный тестовый профиль:
+	Текущий	Эксперимент
+vCPU	12	8
+Guest cores	6	4
+Guest threads/core	2	2
+Host vCPU threads	4–15	4–11
+IOThread	2–3	2–3
+
+Для второго профиля:
+CPU_SOCKETS=1
+CPU_CORES=4
+CPU_THREADS=8
+
+
+-smp cpus=8,maxcpus=8,sockets=1,cores=4,threads=2
+
+
+Проверь, что в OpenCore нет активного патча, жёстко рассчитанного на шесть ядер.
+
+Почему это интересно: ты отдаёшь Linux ещё два физических ядра, а Reims и WindowServer хоста тоже требуют CPU.
+
+Я бы сравнил:
+- Geekbench Multi;
+- компиляцию;
+- present_probe;
+- Safari scrolling;
+- максимальный frame gap.
+Если 8 vCPU дают заметно более плавный интерфейс, а многопоточная производительность падает несущественно — это хороший обмен. Если CPU-нагрузка важнее, оставляй 12.
+6. Performance mode для Ryzen и Radeon
+Раз ноутбук подключён к зарядке, есть смысл проверить максимальный режим производительности хоста.
+CPU
+Сначала:
+powerprofilesctl get
+
+cat /sys/devices/system/cpu/amd_pstate/status
+
+grep -H . /sys/devices/system/cpu/cpufreq/policy*/energy_performance_preference
+
+
+Если доступен Performance profile:
+powerprofilesctl set performance
+
+
+Это должно повысить предпочтение производительности для AMD P-State.
+GPU
+Проверь доступность DPM:
+for f in /sys/class/drm/card*/device/power_dpm_force_performance_level; do
+    echo "$f: $(cat "$f")"
+done
+
+
+Если для Radeon 780M поддерживается high, можно провести обратимый тест:
+echo high | sudo tee /sys/class/drm/cardX/device/power_dpm_force_performance_level
+
+
+После теста вернуть:
+echo auto | sudo tee /sys/class/drm/cardX/device/power_dpm_force_performance_level
+
+
+cardX необходимо определить по PCI ID 1002:15bf.
+
+Следи за температурами и частотами через sensors и amdgpu_top. У 7840HS CPU и iGPU делят общий тепловой и энергетический бюджет: максимальная частота GPU не обязательно улучшит одновременно CPU и GPU workloads.
+
+Не рекомендую пока разгонять частоты через pp_od_clk_voltage.
+7. Проверить два важных компонента Reims
+Это не обязательно настройки, но потенциально критичные вещи.
+A. AppleSMC fix
+В upstream QEMU есть известная проблема с isa-applesmc.
+
+macOS Tahoe регулярно запрашивает список SMC-ключей. В стандартном QEMU это приводило к примерно 22 000 запросов в секунду, загрузке PerfPowerServices на 100% одного ядра и расходованию примерно 119% одного host CPU на простаивающем рабочем столе.
+
+В Reims vendor QEMU это исправлено: обработка GET_KEY_BY_INDEX корректно заканчивает перечисление ключей. Документация QEMU Reims.
+
+Проверь в Activity Monitor macOS:
+- PerfPowerServices;
+- WindowServer;
+- системную загрузку CPU.
+Если PerfPowerServices постоянно занимает целое ядро в idle, проверь, что твой оптимизированный QEMU собран именно с этим исправлением.
+B. Pipeline compiler и cache
+Reims использует дополнительный helper reims-vgpu-compile для компиляции некоторых графических pipeline.
+
+Он должен лежать рядом с исполняемым файлом QEMU.
+
+Проверь:
+QPID=$(pgrep -n -f '[q]emu-system-x86_64.*reims-graphics-pci')
+QEXE=$(readlink -f "/proc/$QPID/exe")
+
+ls -l "$(dirname "$QEXE")/reims-vgpu-compile"
+
+
+Также проверь сохранение runtime cache:
+du -sh ~/.cache/reims-vgpu-rt
+
+
+Не очищай этот каталог без причины. Reims сохраняет там результаты трансляции и pipeline cache. При повторных запусках это может существенно сократить время компиляции графических pipeline.
+
+Важно, чтобы обе точки входа запускали QEMU с одинаковым HOME.
+8. KVM halt polling — необязательный эксперимент
+Ты не ограничен энергопотреблением, поэтому есть ещё один интересный тест.
+
+Reims измерял kvm.halt_poll_ns на Ryzen 7 8745H с Radeon 780M:
+Halt polling	Geekbench Multi
+200 µs	173.1 s
+1 ms	172.5 s
+4 ms	170.1 s
+
+При 4 ms получилось улучшение примерно на 1.7–2.3%.
+
+Но:
+- Safari FPS практически не изменился;
+- KVM стал тратить около двух дополнительных CPU на polling при воспроизведении видео;
+- увеличивается нагрев.
+Источник: Reims — KVM halt polling.
+
+Если хочешь проверить:
+OLD=$(cat /sys/module/kvm/parameters/halt_poll_ns)
+
+echo 4000000 | sudo tee /sys/module/kvm/parameters/halt_poll_ns
+
+
+Проведи Geekbench и верни исходное значение:
+echo "$OLD" | sudo tee /sys/module/kvm/parameters/halt_poll_ns
+
+
+Это эксперимент для CPU throughput и latency пробуждения, а не универсальный ускоритель macOS.
+
+cpu-pm=on я бы всё равно не включал: он заставляет простаивающие vCPU занимать host CPU, а заметного выигрыша в обычной работе не показал.
+
+9. Storage: пока оставить как есть
+Ты уже сделал:
+- VirtIO Block;
+- IOThread;
+- pinning IOThread;
+- pinning vCPU.
+Это хорошая конфигурация.
+
+Я бы пока не менял:
+- cache=writeback;
+- aio;
+- файловую систему;
+- формат диска.
+Reims сравнивал aio=io_uring, cache=none, NVMe и другие варианты на CachyOS с Btrfs. io_uring не дал устойчивого преимущества перед стандартным aio=threads, а cache=none в тестах оказался хуже.
+
+Если диск действительно становится узким местом, сначала проверь:
+findmnt -T "$(realpath ./osx-kvm/mac_hdd_ng.img)" -o FSTYPE,OPTIONS
+
+iostat -xz 1
+
+
+Путь должен указывать именно на активный системный диск, а не на EFI или OpenCore.
+
+Не включай discard=unmap автоматически, особенно если файл лежит на Btrfs.
+
+10. Финальный список по приоритету
+Вот что я действительно рекомендую делать, в таком порядке.
+№	Эксперимент	Приоритет	Ожидаемый эффект
+1	Проверить nice и Ananicy	Высокий	Уменьшение frame stutter
+2	2560×1600 вместо native resolution	Высокий	Плавнее WindowServer
+3	Проверить memfd + prealloc + huge pages	Высокий	Меньше stalls
+4	A/B: 8 против 12 vCPU	Высокий	Баланс CPU и UI
+5	Performance profile AMD P-State	Высокий	Sustained CPU clocks
+6	Проверить SMC fix и pipeline helper	Средний	Убрать лишнюю CPU-нагрузку и pipeline stalls
+7	GPU DPM high	Средний	Потенциально выше GPU clocks
+8	KVM halt polling 4 ms	Низкий	Небольшой прирост CPU
+9	Storage A/B	По необходимости	Меньше I/O latency
+
+11. Что точно не добавлять
+- AMD Vanilla.
+- -cpu host.
+- AVX-512 в гостевых приложениях.
+- cpu-pm=on.
+- mem-lock=on.
+- Shaneee PAT.
+- WhateverGreen.
+- CPUFriend ради производительности.
+- RADV_PERFTEST и RADV_DEBUG с произвольными значениями.
+- nullarc поверх Reims.
+Reims уже исполняет графические команды на реальной Radeon 780M. Дополнительные Hackintosh kexts не превратят его в нативный Apple AMD-драйвер.
+
+12. Последняя диагностика перед изменениями
+Не нужно повторно собирать lscpu или vulkaninfo. У нас эти данные уже есть.
+
+Я бы попросил только следующее:
+QPID=$(pgrep -n -f '[q]emu-system-x86_64.*reims-graphics-pci')
+
+echo "=== QEMU PRIORITY ==="
+ps -p "$QPID" -o pid,ni,cls,rtprio,psr,comm
+
+echo "=== QEMU THREADS ==="
+ps -L -p "$QPID" -o tid,psr,ni,cls,rtprio,comm
+
+echo "=== CGROUP ==="
+cat "/proc/$QPID/cgroup"
+
+echo "=== QEMU ENVIRONMENT ==="
+tr '\0' '\n' < "/proc/$QPID/environ" |
+grep -E '^(HOME|MESA_|VK_|RADV_|MANGOHUD|VK_INSTANCE_LAYERS)' || true
+
+echo "=== MEMORY ==="
+free -h
+cat /proc/pressure/cpu
+cat /proc/pressure/memory
+cat /proc/pressure/io
+
+echo "=== AMD POWER ==="
+powerprofilesctl get 2>/dev/null || true
+cat /sys/devices/system/cpu/amd_pstate/status 2>/dev/null || true
+
+
+И отдельно — строку из QEMU-лога с результатом MADV_COLLAPSE.
+Мой главный вывод
+
+Я бы пока не трогал EFI и CPU model. Наиболее перспективная комбинация для твоего железа:
+- 8–12 vCPU в зависимости от A/B-теста;
+- QEMU nice 0;
+- Performance profile на хосте;
+- shared memfd + preallocation + huge pages;
+- Radeon 780M через RADV;
+- 2560×1600 для более лёгкой композиции;
+- сохранённый Reims pipeline cache.
+
+И ещё одно: если цель — приблизить macOS к настоящему Mac по графической производительности, то Reims уже снимает значительную часть виртуализационных накладных расходов. Следующий потолок — не EFI, а Metal→Vulkan translation, host-side command decoding и возможности самой 780M. Именно туда имеет смысл направлять дальнейшие усилия.
