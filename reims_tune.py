@@ -273,8 +273,12 @@ def launch(profile, trial_id, in_scope, *, direct=False):
         os.execvp('systemd-run', ['systemd-run', '--user', '--scope', '--quiet', '-p', 'CPUWeight=100',
                   '/usr/bin/python3', __file__, profile, '--id', trial_id, '--in-scope'])
     env = dict(os.environ)
+    env.pop('_REIMS_IOS_USB_DEVICE', None)
     if not (env.get('DISPLAY') or env.get('WAYLAND_DISPLAY')):
         raise RuntimeError('Launch from your graphical desktop session')
+    ios_mode = env.get('REIMS_VM_IOS_USB', 'auto')
+    if ios_mode not in ('auto', 'off'):
+        raise RuntimeError('Use REIMS_VM_IOS_USB=auto or off')
     config = {} if direct else BASELINE | PROFILES[profile]
     clipboard = env.get('REIMS_VM_CLIPBOARD')
     if clipboard is not None:
@@ -334,6 +338,15 @@ def launch(profile, trial_id, in_scope, *, direct=False):
             from reims_audio_check import audio_sandbox
             env['REIMS_VM_AUDIO_TEST_SINK'] = scopes.enter_context(audio_sandbox())
             env['PIPEWIRE_PROPS'] = '{ node.dont-fallback = true node.dont-move = true node.dont-reconnect = true }'
+        if ios_mode == 'auto' and profile != 'virtio-audio-sandbox':
+            from ios_usb import MuxUnavailable, remembered_device, usbmux_scope
+            try:
+                phone = remembered_device(STATE)
+                if phone:
+                    scopes.enter_context(usbmux_scope())
+                    env['_REIMS_IOS_USB_DEVICE'] = phone
+            except (MuxUnavailable, OSError, ValueError) as exc:
+                print(f'Reims launch: iOS USB passthrough skipped: {exc}', file=sys.stderr, flush=True)
         env.update({f'REIMS_VM_{k}': v for k, v in config.items()})
         env['REIMS_VM_LOCK_FD'] = str(lock.fileno())
         if not direct:

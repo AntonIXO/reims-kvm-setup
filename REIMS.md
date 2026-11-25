@@ -73,7 +73,11 @@ Use the same launcher for experiments, one at a time. The launcher never writes 
 
 ## Physical iPhone or iPad for Xcode
 
-Only the selected device is passed through, not the whole controller. After plugging it in, unlock it and unmount its file/photo mounts on Linux if they opened. Linux `usbmuxd` must release the device; the runtime mask prevents it reclaiming the phone during USB re-enumeration and is cleared by a host reboot.
+To enable automatic passthrough, connect the device and run `python3 ios_usb.py remember` (add `--port` if several are connected). Regular `./run_vm.sh` and named `--tune` launches then use QEMU's native USB hotplug and reconnect on the remembered port, even if the phone is unplugged at VM startup. Raw test launches, the isolated audio sandbox and `--svga` do not take the phone. The local selection stores only the Linux port and Apple USB product ID, not a serial number: use the same physical port and don't put another device with the same USB product ID there. To change ports, run `remember` again and restart the VM; to opt out, use `REIMS_VM_IOS_USB=off ./run_vm.sh` or `python3 ios_usb.py forget` for future launches.
+
+When automatic passthrough is enabled, the launcher temporarily stops and runtime-masks the Linux `usbmuxd` service, if present, to prevent it from claiming iOS devices. This temporarily disables Linux iOS syncing for the entire VM session. It restores the service on exit if it changed it and does not touch an existing inactive mask. Authorize sudo in the launch terminal if needed; if authorization fails, macOS still boots without the phone. QEMU itself runs unprivileged and needs USB access through the host's existing seat/udev permissions.
+
+To attach manually to a VM already running, unlock the phone and unmount its file/photo mounts on Linux if they opened. If Linux is using it, release it first:
 
 ```sh
 sudo systemctl mask --runtime --now usbmuxd.service
@@ -81,7 +85,7 @@ python3 ios_usb.py attach        # or add --port 1-1 if several Apple devices ar
 python3 ios_usb.py status
 ```
 
-In macOS, open Xcode's Devices and Simulators and accept **Trust This Computer** on the phone. Enable iOS Developer Mode on the phone if Xcode requests it. To return the phone to Linux, detach it, unmask and start `usbmuxd`, then replug if it does not reappear:
+In macOS, open Xcode's Devices and Simulators and accept **Trust This Computer** on the phone if prompted. Enable Developer Mode if Xcode requests it. To return the phone to Linux, shut down the managed VM. If you set a mask manually, detach it first (if the VM is still running), then unmask and start `usbmuxd`, and replug if it does not reappear:
 
 ```sh
 python3 ios_usb.py detach

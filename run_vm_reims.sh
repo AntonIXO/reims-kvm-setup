@@ -255,6 +255,11 @@ args=(
   -serial "file:${log_prefix}serial.log"
   -qmp "unix:$state/qmp.sock,server=on,wait=off"
 )
+# Added only by the managed launcher after reserving the selected device's USB path.
+if [[ -n $inherited_lock && -n ${_REIMS_IOS_USB_DEVICE:-} ]]; then
+  args+=(-device "$_REIMS_IOS_USB_DEVICE")
+fi
+unset _REIMS_IOS_USB_DEVICE
 printf 'Launching existing macOS (%s) with Reims on Radeon; log: %sqemu.log\n' "$mode" "$log_prefix"
 if [[ ${REIMS_VM_PIN:-on} == on ]]; then
   python3 "$vm/pin_reims.py" "$$" "$state/qmp.sock" 9>&- >"${log_prefix}pinning.log" 2>&1 &
