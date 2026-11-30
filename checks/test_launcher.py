@@ -62,6 +62,23 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(args[args.index('-l') + 1], 'fixture-guest')
         self.assertEqual(args[-1], '127.0.0.1')
 
+    def test_measurements_reject_trial_promoted_to_default(self):
+        with tempfile.TemporaryDirectory() as name:
+            state = Path(name)
+            default = state / 'trial-working-disk.qcow2'
+            other = state / 'trial-other-disk.qcow2'
+            default.touch()
+            other.touch()
+            (state / 'default-installation').write_text('working\n')
+            for disk in (default, other):
+                blocks = [{'device': 'MacHDD', 'inserted': {'file': str(disk)}}]
+                with patch.object(tune, 'STATE', state), patch.object(tune, 'qmp', return_value=[blocks]):
+                    if disk == default:
+                        with self.assertRaisesRegex(RuntimeError, 'not the default macOS installation'):
+                            tune.trial_guest()
+                    else:
+                        self.assertEqual(tune.trial_guest()[-1], '127.0.0.1')
+
     def test_named_launch_keeps_clipboard_and_honors_explicit_opt_out(self):
         for override, expected in ((None, 'on'), ('off', 'off'), ('on', 'on')):
             with self.subTest(override=override), tempfile.TemporaryDirectory() as name:
@@ -204,6 +221,40 @@ esac
                     self.assertFalse(any('prealloc=on' in a for a in args))
                     usb = [a for a in args if a.startswith('usb-host,')]
                     self.assertEqual(usb, [ios_usb.remembered_device(state)] if phone == 'auto' else [])
+
+            base = vm / 'mac_hdd_ng.img'
+            disk = state / 'trial-working-disk.qcow2'
+            vars_path = state / 'trial-working-vars.fd'
+            self.assertTrue(any(a.startswith(f'id=MacHDD,if=none,file={base},') for a in args))
+            disk.touch()
+            vars_path.touch()
+            stamp = state / 'trial-working-base-stat'
+            stamp.write_bytes(subprocess.check_output(['stat', '-c', '%y|%s|%i', str(base)]))
+            (state / 'default-installation').write_text('working\n')
+
+            subprocess.run([str(vm / 'run_vm.sh')], env=env, check=True, capture_output=True, timeout=8)
+            args = json.loads((state / 'qemu.log').read_text())
+            self.assertTrue(any(a.startswith(f'id=MacHDD,if=none,file={disk},') for a in args))
+            self.assertIn(f'if=pflash,format=raw,file={vars_path}', args)
+
+            (tools / 'qemu-system-x86_64').symlink_to(binary)
+            (vm / 'OVMF_VARS-current.fd').touch()
+            svga = subprocess.run([str(vm / 'run_vm.sh'), '--svga'], env=env, check=True,
+                                  capture_output=True, text=True, timeout=8)
+            args = json.loads(svga.stdout.splitlines()[-1])
+            self.assertTrue(any(a.startswith(f'id=MacHDD,if=none,file={disk},') for a in args))
+            self.assertIn(f'if=pflash,format=raw,file={vm / "OVMF_VARS-current.fd"}', args)
+
+            trial = subprocess.run([str(vm / 'run_vm.sh'), '--tune-test'],
+                                   env=dict(env, REIMS_VM_TRIAL_ID='working'),
+                                   capture_output=True, text=True, timeout=8)
+            self.assertNotEqual(trial.returncode, 0)
+            self.assertIn('default macOS installation', trial.stderr)
+
+            stamp.write_text('stale\n')
+            stale = subprocess.run([str(vm / 'run_vm.sh')], env=env, capture_output=True, text=True, timeout=8)
+            self.assertNotEqual(stale.returncode, 0)
+            self.assertIn('backing disk changed', stale.stderr)
 
 
 if __name__ == '__main__':

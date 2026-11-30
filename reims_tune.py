@@ -365,9 +365,16 @@ SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-
 
 def trial_guest():
     blocks, = list(qmp(str(STATE / 'qmp.sock'), [('query-block', {})]))
-    filename = next(e['inserted']['file'] for e in blocks if e['device'] == 'MacHDD')
-    if Path(filename).parent != STATE or not re.fullmatch(r'trial-[a-zA-Z0-9_-]+-disk\.qcow2', Path(filename).name):
+    disk = Path(next(e['inserted']['file'] for e in blocks if e['device'] == 'MacHDD'))
+    if disk.parent != STATE or not re.fullmatch(r'trial-[a-zA-Z0-9_-]+-disk\.qcow2', disk.name):
         raise RuntimeError('Measurements only write temporary files in a named trial VM')
+    selection = STATE / 'default-installation'
+    if selection.exists() or selection.is_symlink():
+        label = selection.read_text().rstrip('\n')
+        if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}', label):
+            raise RuntimeError('Invalid default macOS installation selection')
+        if disk.samefile(STATE / f'trial-{label}-disk.qcow2'):
+            raise RuntimeError('Measurements require a separate trial disk, not the default macOS installation')
     return SSH + ['-p', os.environ.get('REIMS_VM_SSH_PORT', '2222'), '-l',
                   os.environ.get('REIMS_VM_SSH_USER') or getpass.getuser(), '127.0.0.1']
 

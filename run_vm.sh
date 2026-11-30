@@ -18,7 +18,7 @@ exec 9>"$REPO_PATH/reims/launch.lock"
 flock -n 9 || { printf 'A macOS VM is already running.\n' >&2; exit 1; }
 source "$REPO_PATH/reims_local.sh"
 load_reims_osk "$REPO_PATH/reims"
-
+select_reims_installation "$REPO_PATH"
 
 rm -f "$REPO_PATH/qemu-monitor.sock" "$REPO_PATH/qemu-qmp.sock"
 # Preserve UEFI/NVRAM across boots (the old unconditional copy erased saved variables).
@@ -53,7 +53,7 @@ args=(
   -device ich9-ahci,id=sata
   -drive id=OpenCoreBoot,if=none,snapshot=on,format=qcow2,file="$REPO_PATH/OpenCore/OpenCore_updated.qcow2"
   -device ide-hd,bus=sata.2,drive=OpenCoreBoot
-  -drive id=MacHDD,if=none,file="$REPO_PATH/mac_hdd_ng.img",format=qcow2,cache=writeback,discard=unmap,aio=threads
+  -drive id=MacHDD,if=none,file="$primary_disk",format=qcow2,cache=writeback,discard=unmap,aio=threads
   -device nvme,serial=nvme-110g,drive=MacHDD
   -netdev user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22 -device vmxnet3,netdev=net0,id=net0,mac=52:54:00:c9:18:27
   -device vmware-svga,vgamem_mb=256

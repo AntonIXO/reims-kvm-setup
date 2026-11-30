@@ -34,7 +34,7 @@ ssh_port=${REIMS_VM_SSH_PORT:-2222}
 mode=${1:---test}
 case "$mode" in
   --test|--tune-test|--cpu-test|--direct) ;;
-  --help|-h) printf 'Usage: %s [--test | --tune-test | --cpu-test | --direct]\n--test boots the existing installation in a separate persistent overlay (default).\n--tune-test and --cpu-test use different persistent overlays for trials.\n--direct writes to the original macOS disk; only use after shutting down the overlay.\n' "$0"; exit ;;
+  --help|-h) printf 'Usage: %s [--test | --tune-test | --cpu-test | --direct]\n--test boots the existing installation in a separate persistent overlay (default for this script).\n--tune-test and --cpu-test use different persistent overlays for trials.\n--direct boots the configured default macOS disk writable; shut down other modes first.\n' "$0"; exit ;;
   *) printf 'Unknown option: %s\n' "$mode" >&2; exit 2 ;;
 esac
 if (( $# > 1 )); then printf 'Expected at most one option\n' >&2; exit 2; fi
@@ -116,10 +116,11 @@ fi
 if ! flock -n 9; then printf 'This Reims VM is already running.\n' >&2; exit 1; fi
 source "$vm/reims_local.sh"
 load_reims_osk "$state"
+select_reims_installation "$vm"
 # Fail if the original is open for writing by the stock QEMU; QEMU takes its own locks again on start.
 qemu-img info -f qcow2 "$base" >/dev/null
-vars=$state/OVMF_VARS.fd
-disk=$base
+vars=$primary_vars
+disk=$primary_disk
 if [[ $mode != --direct ]]; then
   label=test
   [[ $mode != --tune-test ]] || label=tuned-test
@@ -133,6 +134,10 @@ if [[ $mode != --direct ]]; then
   fi
   disk=$state/$label-disk.qcow2
   vars=$state/$label-vars.fd
+  if [[ $disk -ef $primary_disk ]]; then
+    printf 'This disk is the default macOS installation. Use ./run_vm.sh or pick another trial ID.\n' >&2
+    exit 1
+  fi
   stamp=$state/$label-base-stat
   [[ $label != test ]] || stamp=$state/base-stat-at-setup
   base_stamp=$(stat -c '%y|%s|%i' -- "$base")

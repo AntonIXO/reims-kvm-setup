@@ -13,10 +13,12 @@ cd ~/osx-workspace/osx-kvm
 ./run_vm_reims.sh --test     # copy-on-write overlay, leaves the original disk read-only
 ./run_vm_reims.sh --tune-test # separate persistent overlay for tuning trials
 ./run_vm_reims.sh --cpu-test  # separate overlay for CPU/XSAVE diagnostics
-./run_vm.sh --svga           # stock QEMU / VMware SVGA recovery, writes to the original disk
+./run_vm.sh --svga           # stock QEMU / VMware SVGA recovery, uses the same macOS disk
 ```
 
 Run only one VM at a time. Shut down from the Apple menu before changing modes; closing the Reims window is equivalent to cutting power. Direct or recovery boots can invalidate older overlays; the launcher refuses a changed backing disk. Overlays are not merged automatically. Do not discard an overlay that contains work you need.
+
+If `reims/default-installation` names an existing local trial ID, normal Reims boots use that installation's disk and NVRAM instead of opening `mac_hdd_ng.img` for writing. The named disk is no longer available for tuning trials. `--svga` also uses the selected disk, with its own firmware settings. Do not use legacy boot scripts that write to `mac_hdd_ng.img` while it backs the selected installation.
 
 OpenCore's default Reims image, `reims/opencore-macintosh.qcow2`, scans APFS only, hides auxiliary entries and does not force the picker. The EFI entry on the bootloader disk is not offered before Macintosh HD. The original EFI and firmware files are unchanged. For maintenance involving non-APFS boot entries, use `REIMS_VM_BOOT_PICKER=full` with the original Reims EFI or start the stock SVGA recovery launcher.
 
